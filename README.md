@@ -1,45 +1,24 @@
-# AquaGrid – Smart Water Management System
+# AquaGrid — Smart Water Management
 
-**Tagline:** *Every Drop Connected. Every Ward Protected.*
+AquaGrid is a hackathon demonstration for ten simulated municipal wards. It is not connected to a municipal water system and should not be used to report real incidents. Use sample names, addresses, and photos when trying the forms.
 
-AquaGrid is a full-stack smart-city water management platform connecting **Citizens** and **Municipal Water Administration** to monitor ward-level water availability, coordinate emergency water tanker dispatches, report & resolve pipeline leakages with photo evidence, calculate household consumption, and broadcast shortage advisories.
+- **Public:** Ward conditions, supply schedules, sample supply and demand trends, municipal advisories, and a household water calculator.
+- **Citizen account:** Submit tanker requests or pipeline leak reports, attach an optional photo, and track your own submissions.
+- **Municipal administrator:** Edit ward conditions and schedules, dispatch tankers, manage leak repairs, and publish or resolve advisories. This desk requires the Netlify Identity `admin` role. Open Manage and search for 'Identity'.
 
-> **Note on Data:** All ward telemetry, reservoir metrics, tanker fleet records, and initial alerts use clearly labeled **simulated municipal data** across 10 wards (`W-01` through `W-10`), persisted locally in `server/data/db.json` (a lightweight zero-setup alternative to MongoDB).
+## Deployment
 
-## Tech Stack
-- **Frontend:** React 18 (Vite), Tailwind CSS, Lucide Icons, Recharts
-- **Backend:** Node.js, Express, Multer (image upload handling), persistent JSON datastore (`server/store.js`)
+Netlify builds the Vite frontend with Node.js 24, publishes `dist`, and routes `/api/*` and `/uploads/*` to the Express Netlify Server. Netlify Database stores the records; the checked-in migration is applied during deployment, and the database seeds the simulated dataset on first use. Leakage photos are stored in Netlify Blobs and can only be retrieved by the owner or an administrator. Netlify Identity handles authentication and email confirmation.
 
-## Key Features
-### Citizen Portal
-1. **Ward-wise Water Dashboard:** Live status (`Normal`, `Limited`, `Shortage`), reservoir tank %, line pressure (PSI), supply vs. demand chart, and morning/evening supply timings for 10 wards.
-2. **Water Tanker Allocation:** Request emergency tankers (`5,000L` / `10,000L` / `20,000L`) and track real-time approval, tanker assignment, driver, and ETA.
-3. **Pipeline Leakage Reporting:** Submit leakage reports with ward, location, severity, description, and uploaded photo evidence (`multipart/form-data`), and track repair progress.
-4. **Household Water Calculator:** Interactive daily & monthly consumption estimator with per-capita LPCD benchmarking, breakdown charts, and dynamic water-saving tips.
-5. **Shortage Notifications:** Real-time municipal shortage alert banner, notification bell, and filterable alerts center.
+After deployment, open the home page to confirm the ward overview loads. `/api/health` checks that the server is reachable; `/api/bootstrap` checks that the dashboard can load its data. Test sign-in and uploads on a deployed preview.
 
-### Municipal Admin Panel
-1. **Command Overview:** Live queues for pending tankers, open leakage reports, disrupted wards, and water saved.
-2. **Ward & Schedule Control:** Update ward status, reservoir/pressure metrics, and supply timings in real time.
-3. **Tanker Dispatch Desk:** Approve/reject requests, assign fleet tankers (`TNK-101`–`TNK-106`), set ETAs, and mark deliveries complete.
-4. **Leakage Complaint Queue:** Inspect citizen-uploaded photos, dispatch repair squads, and mark leaks resolved (automatically calculating prevented water loss).
-5. **Alert Publisher:** Broadcast new shortage notifications or resolve active alerts.
-6. **Analytics & Reports:** Interactive 7-day trends, ward status breakdown, and 1-click CSV report export.
+## Local development
 
-## Running Locally
-```bash
-# 1. Install dependencies (if not already installed)
-npm run install:all
+With Node.js 24 and the Netlify CLI installed, run:
 
-# 2. Build frontend & start Express server (serves both API + built UI on port 5000)
-npm run build
-npm start
+```sh
+npm ci
+netlify dev --port 8889
 ```
-Or run in development mode (API on `:5000`, Vite dev server on `:5173` with `/api` proxy):
-```bash
-# Terminal 1
-npm run dev:server
 
-# Terminal 2
-npm run dev:client
-```
+Open `http://localhost:5173` for the Vite UI. Vite proxies API and photo requests to Netlify Dev on port 8889. The API needs a Netlify Database context with the schema applied; Netlify Dev does not emulate Identity.
