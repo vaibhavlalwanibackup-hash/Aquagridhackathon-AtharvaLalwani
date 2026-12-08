@@ -1,38 +1,96 @@
-const express = require('express');
-const cors = require('cors');
-const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-const { loadDb, saveDb, resetDb, UPLOADS_DIR } = require('./store');
+import { randomUUID } from 'node:crypto';
+import { getStore } from '@netlify/blobs';
+import express from 'express';
+import multer from 'multer';
+import { loadDb, updateDb } from './db/index.js';
+import { getSampleLeakageImage } from './store.js';
 
-const app = express();
-const PORT = process.env.PORT || 5000;
-
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
-
-// Configure multer for real citizen leakage image uploads
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '.png').toLowerCase() || '.png';
-    const safeName = `leak-${Date.now()}-${Math.random().toString(36).slice(2, 7)}${ext}`;
-    cb(null, safeName);
-  },
+export const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '24kb' }));
+app.use(['/api', '/uploads'], (_req, res, next) => {
+  res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+  next();
 });
 
 const upload = multer({
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (!file.mimetype || file.mimetype.startsWith('image/')) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only image files are permitted'));
-    }
-  },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, fields: 8, fieldSize: 2000, files: 1, parts: 10 },
 });
+const getPhotoStore = () => getStore({ name: 'leakage-photos', consistency: 'strong' });
+const identityUserUrl = new URL('/.netlify/identity/user', process.env.URL || 'https://aquagridhackathon-atharvalalwani.netlify.app');
+identityUserUrl.protocol = 'https:';
+
+async function identify(req, _res, next) {
+  const cookie = /(?:^|;\s*)nf_jwt=([^;]+)/.exec(req.headers.cookie || '')?.[1];
+  if (cookie && /^[\w.-]+$/.test(cookie) && cookie.length < 8192) {
+    const response = await fetch(identityUserUrl, {
+      headers: { Authorization: `Bearer ${cookie}` },
+      redirect: 'error', signal: AbortSignal.timeout(5000),
+    }).catch(() => {
+      throw new ApiError(503, 'Sign-in verification is temporarily unavailable.');
+    });
+    if (response.ok) {
+      const user = await response.json();
+      if (user.id) {
+        const roles = user.app_metadata?.roles ?? user.app_metadata?.authorization?.roles;
+        req.user = { id: user.id, email: user.email, admin: Array.isArray(roles) && roles.includes('admin') };
+      }
+    } else if (response.status >= 500 || response.status === 429) {
+      throw new ApiError(503, 'Sign-in verification is temporarily unavailable.');
+    }
+  }
+  next();
+}
+
+function requireUser(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Sign in to continue.' });
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.user?.admin) return res.status(403).json({ error: 'Municipal administrator access is required.' });
+  next();
+}
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function text(value, fallback = '') {
+  return typeof value === 'string' ? value.trim().slice(0, 1500) : fallback;
+}
+
+function safeRecords(records, user) {
+  return records.filter((record) => user?.admin || (user && record.ownerId === user.id)).map((record) => {
+    const { ownerId, adminNotes, ...publicFields } = record;
+    return user.admin ? { ...publicFields, adminNotes } : publicFields;
+  });
+}
+
+function read(handler) {
+  return async (req, res) => res.json(handler(await loadDb(req.user), req));
+}
+
+function write(handler, status = 200) {
+  return async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      throw new ApiError(400, 'A request body is required.');
+    }
+    const result = await updateDb((data) => handler(data, req));
+    res.status(status).json(result);
+  };
+}
+
+function photoType(buffer) {
+  if (buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
+  if (buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return 'image/jpeg';
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  throw new ApiError(415, 'Upload a JPEG, PNG, or WebP photo.');
+}
 
 function computeAnalytics(db) {
   const wards = db.wards || [];
@@ -99,29 +157,30 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'AquaGrid API', timestamp: new Date().toISOString() });
 });
 
-app.get('/api/bootstrap', (_req, res) => {
-  const db = loadDb();
-  res.json({
+app.use('/api', (req, res, next) => {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.get('X-AquaGrid-Request') !== '1') {
+    return res.status(403).json({ error: 'The request must originate from AquaGrid.' });
+  }
+  next();
+}, identify);
+
+app.get('/api/bootstrap', read((db, req) => ({
+    user: req.user ?? null,
     meta: db.meta,
     wards: db.wards,
     tankers: db.tankers,
-    tankerRequests: db.tankerRequests,
-    leakages: db.leakages,
+    tankerRequests: safeRecords(db.tankerRequests, req.user),
+    leakages: safeRecords(db.leakages, req.user),
     notifications: db.notifications,
     analytics: computeAnalytics(db),
-  });
-});
+})));
 
 // --- Wards & Schedules ---
-app.get('/api/wards', (_req, res) => {
-  const db = loadDb();
-  res.json(db.wards);
-});
+app.get('/api/wards', read((db) => db.wards));
 
-app.patch('/api/wards/:id', (req, res) => {
-  const db = loadDb();
+app.patch('/api/wards/:id', requireUser, requireAdmin, write((db, req) => {
   const idx = db.wards.findIndex((w) => w.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Ward not found' });
+  if (idx === -1) throw new ApiError(404, 'Ward not found');
 
   const allowedStatuses = ['Normal', 'Limited', 'Shortage'];
   const current = db.wards[idx];
@@ -136,8 +195,11 @@ app.patch('/api/wards/:id', (req, res) => {
     scheduleNotes,
   } = req.body;
 
-  if (status && !allowedStatuses.includes(status)) {
-    return res.status(400).json({ error: 'Invalid ward status' });
+  if (status !== undefined && !allowedStatuses.includes(status)) {
+    throw new ApiError(400, 'Invalid ward status');
+  }
+  if ([reservoirLevel, pressurePsi, dailySupplyMLD].some((value) => value !== undefined && (value === '' || !['number', 'string'].includes(typeof value) || !Number.isFinite(Number(value))))) {
+    throw new ApiError(400, 'Ward metrics must be finite numbers.');
   }
 
   db.wards[idx] = {
@@ -156,46 +218,40 @@ app.patch('/api/wards/:id', (req, res) => {
     lastUpdated: new Date().toISOString(),
   };
 
-  saveDb(db);
-  res.json(db.wards[idx]);
-});
+  return db.wards[idx];
+}));
 
 // --- Tanker Fleet & Citizen Requests ---
-app.get('/api/tankers', (_req, res) => {
-  const db = loadDb();
-  res.json(db.tankers);
-});
+app.get('/api/tankers', requireUser, requireAdmin, read((db) => db.tankers));
 
-app.get('/api/tanker-requests', (_req, res) => {
-  const db = loadDb();
-  res.json(db.tankerRequests);
-});
+app.get('/api/tanker-requests', requireUser, read((db, req) => safeRecords(db.tankerRequests, req.user)));
 
-app.post('/api/tanker-requests', (req, res) => {
-  const db = loadDb();
+app.post('/api/tanker-requests', requireUser, write((db, req) => {
   const { citizenName, phone, wardId, address, facilityType, capacityLiters, urgency, reason } = req.body;
 
-  if (!citizenName || !wardId || !address) {
-    return res.status(400).json({ error: 'Citizen name, ward, and delivery address are required.' });
+  if (!text(citizenName) || !wardId || !text(address)) {
+    throw new ApiError(400, 'Citizen name, ward, and delivery address are required.');
   }
 
   const ward = db.wards.find((w) => w.id === wardId);
-  if (!ward) return res.status(400).json({ error: 'Selected ward does not exist.' });
+  if (!ward) throw new ApiError(400, 'Selected ward does not exist.');
+  const capacity = Number(capacityLiters ?? 10000);
+  if (![5000, 10000, 20000].includes(capacity)) throw new ApiError(400, 'Invalid tanker capacity.');
 
-  const nextNum = 2045 + db.tankerRequests.length;
   const now = new Date().toISOString();
 
   const newRequest = {
-    id: `TR-${nextNum}`,
-    citizenName: String(citizenName).trim(),
-    phone: String(phone || '+91-98000-00000').trim(),
+    id: `TR-${randomUUID()}`,
+    ownerId: req.user.id,
+    citizenName: text(citizenName),
+    phone: text(phone),
     wardId: ward.id,
     wardName: `${ward.code} · ${ward.name}`,
-    address: String(address).trim(),
-    facilityType: String(facilityType || 'Residential Household').trim(),
-    capacityLiters: Number(capacityLiters || 10000),
-    urgency: String(urgency || 'High').trim(),
-    reason: String(reason || 'Low pipeline pressure / emergency household requirement.').trim(),
+    address: text(address),
+    facilityType: text(facilityType) || 'Residential Household',
+    capacityLiters: capacity,
+    urgency: text(urgency) || 'High',
+    reason: text(reason),
     status: 'Pending',
     assignedTankerId: null,
     assignedDriver: null,
@@ -206,28 +262,30 @@ app.post('/api/tanker-requests', (req, res) => {
   };
 
   db.tankerRequests.unshift(newRequest);
-  saveDb(db);
-  res.status(201).json(newRequest);
-});
+  return safeRecords([newRequest], req.user)[0];
+}, 201));
 
-app.patch('/api/tanker-requests/:id', (req, res) => {
-  const db = loadDb();
+app.patch('/api/tanker-requests/:id', requireUser, requireAdmin, write((db, req) => {
   const idx = db.tankerRequests.findIndex((r) => r.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Tanker request not found' });
+  if (idx === -1) throw new ApiError(404, 'Tanker request not found');
 
   const current = db.tankerRequests[idx];
   const { status, assignedTankerId, eta, adminNotes } = req.body;
   const allowed = ['Pending', 'Approved', 'Dispatched', 'Delivered', 'Rejected'];
 
-  if (status && !allowed.includes(status)) {
-    return res.status(400).json({ error: 'Invalid tanker request status' });
+  if (status !== undefined && !allowed.includes(status)) {
+    throw new ApiError(400, 'Invalid tanker request status');
   }
 
-  let nextDriver = current.assignedDriver;
-  let nextTankerId = assignedTankerId !== undefined ? assignedTankerId : current.assignedTankerId;
-
-  // Release previously assigned tanker if changing tanker or completing/rejecting
-  if (current.assignedTankerId && (nextTankerId !== current.assignedTankerId || ['Delivered', 'Rejected'].includes(status))) {
+  const nextStatus = status ?? current.status;
+  const nextTankerId = assignedTankerId !== undefined ? assignedTankerId : current.assignedTankerId;
+  const active = ['Approved', 'Dispatched'].includes(nextStatus);
+  const tanker = db.tankers.find((item) => item.id === nextTankerId);
+  const taken = (id) => db.tankerRequests.some((request) => request.id !== current.id && request.assignedTankerId === id && ['Approved', 'Dispatched'].includes(request.status));
+  if (nextTankerId && !tanker) throw new ApiError(400, 'Tanker not found.');
+  if (active && (!tanker || tanker.capacityLiters < current.capacityLiters)) throw new ApiError(400, 'Assign a tanker with sufficient capacity first.');
+  if (active && taken(nextTankerId)) throw new ApiError(409, 'That tanker is already assigned.');
+  if (current.assignedTankerId && !taken(current.assignedTankerId) && (!active || nextTankerId !== current.assignedTankerId)) {
     const oldTanker = db.tankers.find((t) => t.id === current.assignedTankerId);
     if (oldTanker) {
       oldTanker.status = 'Available';
@@ -235,30 +293,16 @@ app.patch('/api/tanker-requests/:id', (req, res) => {
     }
   }
 
-  if (nextTankerId) {
-    const tanker = db.tankers.find((t) => t.id === nextTankerId);
-    if (tanker) {
-      nextDriver = tanker.driver;
-      if (status === 'Delivered' || status === 'Rejected') {
-        tanker.status = 'Available';
-        tanker.currentWard = 'Central Depot';
-      } else if (status === 'Dispatched') {
-        tanker.status = 'In Transit';
-        tanker.currentWard = current.wardName.split(' · ')[0];
-      } else {
-        tanker.status = 'Assigned';
-        tanker.currentWard = current.wardName.split(' · ')[0];
-      }
-    }
-  } else {
-    nextDriver = null;
+  if (active) {
+    tanker.status = nextStatus === 'Dispatched' ? 'In Transit' : 'Assigned';
+    tanker.currentWard = current.wardName.split(' · ')[0];
   }
 
   db.tankerRequests[idx] = {
     ...current,
-    status: status ?? current.status,
+    status: nextStatus,
     assignedTankerId: nextTankerId || null,
-    assignedDriver: nextDriver,
+    assignedDriver: tanker?.driver ?? null,
     eta:
       status === 'Delivered'
         ? 'Completed'
@@ -271,49 +315,40 @@ app.patch('/api/tanker-requests/:id', (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  saveDb(db);
-  res.json({ request: db.tankerRequests[idx], tankers: db.tankers });
-});
+  return { request: safeRecords([db.tankerRequests[idx]], req.user)[0], tankers: db.tankers };
+}));
 
 // --- Pipeline Leakage Reporting ---
-app.get('/api/leakages', (_req, res) => {
-  const db = loadDb();
-  res.json(db.leakages);
-});
+app.get('/api/leakages', requireUser, read((db, req) => safeRecords(db.leakages, req.user)));
 
-app.post('/api/leakages', upload.single('image'), (req, res) => {
-  const db = loadDb();
-  const { citizenName, phone, wardId, location, severity, description, sampleImageUrl } = req.body;
+app.post('/api/leakages', requireUser, upload.single('image'), async (req, res) => {
+  const { citizenName, phone, wardId, location, severity, description } = req.body ?? {};
 
-  if (!wardId || !location || !description) {
-    return res.status(400).json({ error: 'Ward, location, and description are required.' });
+  if (!wardId || !text(location) || !text(description)) {
+    throw new ApiError(400, 'Ward, location, and description are required.');
   }
 
-  const ward = db.wards.find((w) => w.id === wardId);
-  if (!ward) return res.status(400).json({ error: 'Invalid ward selected.' });
+  const { wards } = await loadDb();
+  const ward = wards.find((w) => w.id === wardId);
+  if (!ward) throw new ApiError(400, 'Invalid ward selected.');
 
-  const severityLossMap = {
-    'Minor Drip': 200,
-    'Moderate Burst': 950,
-    'Major Mainline Break': 2500,
-  };
-
-  const imageUrl = req.file
-    ? `/uploads/${req.file.filename}`
-    : sampleImageUrl || '/uploads/sample-mainline-leak.svg';
-
+  const severityLossMap = new Map([['Minor Drip', 200], ['Moderate Burst', 950], ['Major Mainline Break', 2500]]);
+  const id = `LK-${randomUUID()}`;
+  const contentType = req.file ? photoType(req.file.buffer) : null;
+  const photos = contentType ? getPhotoStore() : null;
   const now = new Date().toISOString();
   const newLeakage = {
-    id: `LK-${505 + db.leakages.length}`,
-    citizenName: String(citizenName || 'Concerned Citizen').trim(),
-    phone: String(phone || '+91-98000-12345').trim(),
+    id,
+    ownerId: req.user.id,
+    citizenName: text(citizenName) || 'Concerned Citizen',
+    phone: text(phone),
     wardId: ward.id,
     wardName: `${ward.code} · ${ward.name}`,
-    location: String(location).trim(),
-    severity: severityLossMap[severity] ? severity : 'Moderate Burst',
-    estimatedLossLph: severityLossMap[severity] || 950,
-    description: String(description).trim(),
-    imageUrl,
+    location: text(location),
+    severity: severityLossMap.has(severity) ? severity : 'Moderate Burst',
+    estimatedLossLph: severityLossMap.get(severity) ?? 950,
+    description: text(description),
+    imageUrl: photos ? `/uploads/${id}` : null,
     status: 'Reported',
     assignedCrew: null,
     adminNotes: '',
@@ -322,22 +357,37 @@ app.post('/api/leakages', upload.single('image'), (req, res) => {
     updatedAt: now,
   };
 
-  db.leakages.unshift(newLeakage);
-  saveDb(db);
-  res.status(201).json(newLeakage);
+  if (photos) await photos.set(id, new Blob([req.file.buffer], { type: contentType }), { metadata: { contentType } });
+  try {
+    await updateDb((db) => db.leakages.unshift(newLeakage));
+  } catch (error) {
+    if (photos) await photos.delete(id).catch(() => console.error('Unable to clean up an unattached leakage photo.'));
+    throw error;
+  }
+  res.status(201).json(safeRecords([newLeakage], req.user)[0]);
 });
 
-app.patch('/api/leakages/:id', (req, res) => {
-  const db = loadDb();
+app.get('/uploads/:id', identify, requireUser, async (req, res) => {
+  const db = await loadDb(req.user);
+  const imageUrl = `/uploads/${req.params.id}`;
+  if (!db.leakages.some((record) => record.imageUrl === imageUrl)) throw new ApiError(404, 'Photo not found.');
+  const sample = getSampleLeakageImage(req.params.id);
+  if (sample) return res.type('image/svg+xml').send(sample);
+  const image = await getPhotoStore().getWithMetadata(req.params.id, { type: 'arrayBuffer' });
+  if (!image) throw new ApiError(404, 'Photo not found.');
+  res.type(image.metadata.contentType ?? 'application/octet-stream').send(Buffer.from(image.data));
+});
+
+app.patch('/api/leakages/:id', requireUser, requireAdmin, write((db, req) => {
   const idx = db.leakages.findIndex((l) => l.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Leakage report not found' });
+  if (idx === -1) throw new ApiError(404, 'Leakage report not found');
 
   const current = db.leakages[idx];
   const { status, assignedCrew, adminNotes } = req.body;
   const allowed = ['Reported', 'Inspecting', 'Repair Crew Assigned', 'Resolved'];
 
-  if (status && !allowed.includes(status)) {
-    return res.status(400).json({ error: 'Invalid leakage status' });
+  if (status !== undefined && !allowed.includes(status)) {
+    throw new ApiError(400, 'Invalid leakage status');
   }
 
   const nextStatus = status ?? current.status;
@@ -350,111 +400,70 @@ app.patch('/api/leakages/:id', (req, res) => {
   db.leakages[idx] = {
     ...current,
     status: nextStatus,
-    assignedCrew: assignedCrew !== undefined ? assignedCrew : current.assignedCrew,
-    adminNotes: adminNotes !== undefined ? String(adminNotes) : current.adminNotes,
+    assignedCrew: assignedCrew !== undefined ? text(assignedCrew) || null : current.assignedCrew,
+    adminNotes: adminNotes !== undefined ? text(adminNotes) : current.adminNotes,
     waterSavedLiters: savedLiters,
     updatedAt: new Date().toISOString(),
   };
 
-  saveDb(db);
-  res.json(db.leakages[idx]);
-});
+  return safeRecords([db.leakages[idx]], req.user)[0];
+}));
 
 // --- Shortage Notifications ---
-app.get('/api/notifications', (_req, res) => {
-  const db = loadDb();
-  res.json(db.notifications);
-});
+app.get('/api/notifications', read((db) => db.notifications));
 
-app.post('/api/notifications', (req, res) => {
-  const db = loadDb();
+app.post('/api/notifications', requireUser, requireAdmin, write((db, req) => {
   const { title, affectedWards, severity, reason, expectedDuration, advisory } = req.body;
 
-  if (!title || !reason || !expectedDuration || !Array.isArray(affectedWards) || affectedWards.length === 0) {
-    return res.status(400).json({
-      error: 'Title, affected wards, reason, and expected duration are required.',
-    });
+  if (!text(title) || !text(reason) || !text(expectedDuration) || !Array.isArray(affectedWards) || affectedWards.length === 0) {
+    throw new ApiError(400, 'Title, affected wards, reason, and expected duration are required.');
   }
 
-  const wardNames = affectedWards
-    .map((id) => db.wards.find((w) => w.id === id))
-    .filter(Boolean)
-    .map((w) => `${w.code} · ${w.name}`);
+  const selectedWards = db.wards.filter((ward) => affectedWards.includes(ward.id));
+  if (selectedWards.length !== new Set(affectedWards).size) throw new ApiError(400, 'Invalid ward selected.');
 
   const newAlert = {
-    id: `ALT-${905 + db.notifications.length}`,
-    title: String(title).trim(),
-    affectedWards,
-    affectedWardNames: wardNames,
+    id: `ALT-${randomUUID()}`,
+    title: text(title),
+    affectedWards: selectedWards.map((ward) => ward.id),
+    affectedWardNames: selectedWards.map((ward) => `${ward.code} · ${ward.name}`),
     severity: ['Critical', 'Warning', 'Advisory'].includes(severity) ? severity : 'Warning',
-    reason: String(reason).trim(),
-    expectedDuration: String(expectedDuration).trim(),
-    advisory: String(advisory || 'Store essential drinking water and report any pressure drops.').trim(),
+    reason: text(reason),
+    expectedDuration: text(expectedDuration),
+    advisory: text(advisory) || 'Store essential drinking water and report any pressure drops.',
     active: true,
     publishedBy: 'Municipal Water Admin',
     createdAt: new Date().toISOString(),
   };
 
   db.notifications.unshift(newAlert);
-  saveDb(db);
-  res.status(201).json(newAlert);
-});
+  return newAlert;
+}, 201));
 
-app.patch('/api/notifications/:id', (req, res) => {
-  const db = loadDb();
+app.patch('/api/notifications/:id', requireUser, requireAdmin, write((db, req) => {
   const idx = db.notifications.findIndex((n) => n.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Notification not found' });
+  if (idx === -1) throw new ApiError(404, 'Notification not found');
 
   const { active } = req.body;
+  if (typeof active !== 'boolean') throw new ApiError(400, 'Alert state must be true or false.');
   db.notifications[idx] = {
     ...db.notifications[idx],
-    active: active !== undefined ? Boolean(active) : !db.notifications[idx].active,
+    active,
     severity: active === false ? 'Resolved' : db.notifications[idx].severity === 'Resolved' ? 'Advisory' : db.notifications[idx].severity,
   };
 
-  saveDb(db);
-  res.json(db.notifications[idx]);
-});
+  return db.notifications[idx];
+}));
 
-// --- Analytics & Demo Reset ---
-app.get('/api/analytics', (_req, res) => {
-  const db = loadDb();
-  res.json(computeAnalytics(db));
-});
-
-app.post('/api/demo/reset', (_req, res) => {
-  const db = resetDb();
-  res.json({
-    ok: true,
-    message: 'Simulated municipal dataset restored to initial state.',
-    data: {
-      meta: db.meta,
-      wards: db.wards,
-      tankers: db.tankers,
-      tankerRequests: db.tankerRequests,
-      leakages: db.leakages,
-      notifications: db.notifications,
-      analytics: computeAnalytics(db),
-    },
-  });
-});
-
-// Serve built frontend in production if client/dist exists
-const distPath = path.join(__dirname, '..', 'client', 'dist');
-if (fs.existsSync(distPath)) {
-  app.use(express.static(distPath));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/uploads')) return next();
-    res.sendFile(path.join(distPath, 'index.html'));
-  });
-}
+app.get('/api/analytics', read((db) => computeAnalytics(db)));
+app.use((_req, res) => res.status(404).json({ error: 'Not found.' }));
 
 app.use((err, _req, res, _next) => {
-  console.error('API Error:', err.message);
-  res.status(400).json({ error: err.message || 'Bad request' });
-});
-
-app.listen(PORT, () => {
-  loadDb();
-  console.log(`AquaGrid API server listening on http://localhost:${PORT}`);
+  if (err instanceof ApiError) return res.status(err.status).json({ error: err.message });
+  if (err instanceof multer.MulterError) {
+    return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: 'Upload one photo no larger than 5 MB and check the form fields.' });
+  }
+  if (err.status === 400 || err.status === 413) return res.status(err.status).json({ error: 'The request body is invalid or too large.' });
+  console.error('AquaGrid operation failed.', err.name, err.cause?.code ?? err.code ?? '');
+  res.status(503).json({ error: 'AquaGrid is temporarily unavailable. Please retry.' });
 });

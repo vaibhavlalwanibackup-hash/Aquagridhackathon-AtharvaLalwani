@@ -1,18 +1,4 @@
-const fs = require('fs');
-const path = require('path');
-
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_PATH = path.join(DATA_DIR, 'db.json');
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
-
-function ensureDirectories() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
-
-function createSampleLeakageImages() {
-  ensureDirectories();
-
+export function getSampleLeakageImage(filename) {
   const samples = [
     {
       filename: 'sample-mainline-leak.svg',
@@ -37,18 +23,18 @@ function createSampleLeakageImages() {
     },
   ];
 
-  for (const s of samples) {
-    const filePath = path.join(UPLOADS_DIR, s.filename);
-    if (!fs.existsSync(filePath)) {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480">
+  const sample = samples.find((entry) => entry.filename === filename);
+  if (!sample) return null;
+  const { bg, accent, title, subtitle } = sample;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="480" viewBox="0 0 800 480">
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="${s.bg}"/>
+      <stop offset="0%" stop-color="${bg}"/>
       <stop offset="100%" stop-color="#1E3A5F"/>
     </linearGradient>
     <linearGradient id="puddle" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0284C7" stop-opacity="0.7"/>
-      <stop offset="50%" stop-color="${s.accent}" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="${accent}" stop-opacity="0.9"/>
       <stop offset="100%" stop-color="#0369A1" stop-opacity="0.7"/>
     </linearGradient>
   </defs>
@@ -59,21 +45,17 @@ function createSampleLeakageImages() {
   <rect x="120" y="255" width="560" height="36" rx="6" fill="#64748B" stroke="#94A3B8" stroke-width="2"/>
   <rect x="370" y="247" width="60" height="52" rx="4" fill="#475569" stroke="#CBD5E1" stroke-width="2"/>
   <!-- Water spray & puddle -->
-  <path d="M400 250 Q365 180 330 220 M400 250 Q400 155 405 210 M400 250 Q435 180 475 225" fill="none" stroke="${s.accent}" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
+  <path d="M400 250 Q365 180 330 220 M400 250 Q400 155 405 210 M400 250 Q435 180 475 225" fill="none" stroke="${accent}" stroke-width="5" stroke-linecap="round" opacity="0.9"/>
   <ellipse cx="400" cy="375" rx="220" ry="42" fill="url(#puddle)"/>
   <ellipse cx="400" cy="375" rx="145" ry="22" fill="#38BDF8" opacity="0.35"/>
   <!-- Overlay telemetry badge -->
-  <rect x="28" y="24" width="460" height="74" rx="12" fill="#061830" fill-opacity="0.86" stroke="${s.accent}" stroke-width="1.5"/>
-  <circle cx="54" cy="50" r="7" fill="${s.accent}"/>
-  <text x="72" y="55" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700">${s.title}</text>
-  <text x="72" y="80" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="13">${s.subtitle}</text>
+  <rect x="28" y="24" width="460" height="74" rx="12" fill="#061830" fill-opacity="0.86" stroke="${accent}" stroke-width="1.5"/>
+  <circle cx="54" cy="50" r="7" fill="${accent}"/>
+  <text x="72" y="55" fill="#F8FAFC" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700">${title}</text>
+  <text x="72" y="80" fill="#94A3B8" font-family="Segoe UI, Arial, sans-serif" font-size="13">${subtitle}</text>
 </svg>`;
-      fs.writeFileSync(filePath, svg, 'utf8');
-    }
-  }
 }
-
-function getSeedData() {
+export function getSeedData() {
   const now = new Date();
   const hoursAgo = (h) => new Date(now.getTime() - h * 3600 * 1000).toISOString();
 
@@ -509,42 +491,3 @@ function getSeedData() {
     ],
   };
 }
-
-let dbCache = null;
-
-function loadDb() {
-  createSampleLeakageImages();
-  if (dbCache) return dbCache;
-  if (fs.existsSync(DB_PATH)) {
-    try {
-      const raw = fs.readFileSync(DB_PATH, 'utf8');
-      dbCache = JSON.parse(raw);
-      return dbCache;
-    } catch (err) {
-      console.error('Failed to parse db.json, re-seeding:', err.message);
-    }
-  }
-  dbCache = getSeedData();
-  saveDb(dbCache);
-  return dbCache;
-}
-
-function saveDb(nextDb) {
-  ensureDirectories();
-  dbCache = nextDb;
-  fs.writeFileSync(DB_PATH, JSON.stringify(dbCache, null, 2), 'utf8');
-  return dbCache;
-}
-
-function resetDb() {
-  createSampleLeakageImages();
-  const seeded = getSeedData();
-  return saveDb(seeded);
-}
-
-module.exports = {
-  loadDb,
-  saveDb,
-  resetDb,
-  UPLOADS_DIR,
-};
